@@ -1,7 +1,7 @@
 import numpy as np
 
 # 加载 npz 文件
-data = np.load("IEMOCAP_Vector/iemocap_checkpoint.npz", allow_pickle=True)
+data = np.load("IEMOCAP_Vector/Session1_embeddings.npz", allow_pickle=True)
 
 # 查看所有键
 print("Keys in npz file:", data.files)

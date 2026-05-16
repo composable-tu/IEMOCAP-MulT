@@ -7,6 +7,7 @@ import sys
 import torch
 import subprocess
 from tqdm import tqdm
+import argparse
 
 
 class IemocapMultimodalEmbedder:
@@ -103,7 +104,7 @@ def find_media_path(session_path: Path, episode: str, media_type: str) -> Option
     else:
         search_path = session_path / "dialog" / "avi" / "DivX"
         pattern = f"{episode}.avi"
-    
+
     for ext in ["", ".", "_"]:
         candidate = search_path / f"{pattern}{ext}"
         if ext and candidate.exists():
@@ -145,24 +146,24 @@ def extract_video_segment(video_path: Path, start: float, end: float, output_pat
 def load_session_multimodal(session_path: Path) -> Tuple[List[Dict], List[str]]:
     transcriptions_dir = session_path / "dialog" / "transcriptions"
     categorical_dir = session_path / "dialog" / "EmoEvaluation" / "Categorical"
-    
+
     all_labels = {}
     for cat_file in categorical_dir.glob("*_cat.txt"):
         all_labels.update(load_categorical_labels(cat_file))
-    
+
     documents = []
     labels = []
-    
+
     for trans_file in transcriptions_dir.glob("*.txt"):
         utterances = parse_transcription_with_timestamps(trans_file)
-        
+
         for utt in utterances:
             episode = utt["episode"]
             audio_path = find_media_path(session_path, episode, "audio")
             video_path = find_media_path(session_path, episode, "video")
-            
+
             doc = {"text": utt["text"]}
-            
+
             if audio_path:
                 doc["audio"] = str(audio_path)
                 doc["audio_start"] = utt["start"]
@@ -171,19 +172,19 @@ def load_session_multimodal(session_path: Path) -> Tuple[List[Dict], List[str]]:
                 doc["video"] = str(video_path)
                 doc["video_start"] = utt["start"]
                 doc["video_end"] = utt["end"]
-            
+
             documents.append(doc)
             labels.append(all_labels.get(utt["utt_id"], "Unknown"))
-    
+
     return documents, labels
 
 
 def extract_and_encode_single(embedder: IemocapMultimodalEmbedder, doc: Dict) -> np.ndarray:
     import tempfile
-    
+
     temp_files = []
     final_doc = {"text": doc["text"]}
-    
+
     try:
         if "audio" in doc:
             with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as f:
@@ -191,14 +192,14 @@ def extract_and_encode_single(embedder: IemocapMultimodalEmbedder, doc: Dict) ->
                 temp_files.append(audio_temp)
             extract_audio_segment(Path(doc["audio"]), doc.get("audio_start", 0), doc.get("audio_end", 60), Path(audio_temp))
             final_doc["audio"] = audio_temp
-        
+
         if "video" in doc:
             with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
                 video_temp = f.name
                 temp_files.append(video_temp)
             extract_video_segment(Path(doc["video"]), doc.get("video_start", 0), doc.get("video_end", 60), Path(video_temp))
             final_doc["video"] = video_temp
-        
+
         return embedder.encode_document(**final_doc)
     finally:
         for temp_file in temp_files:
@@ -208,36 +209,35 @@ def extract_and_encode_single(embedder: IemocapMultimodalEmbedder, doc: Dict) ->
                 pass
 
 
-def main(iemocap_path: str = None, device: str = None):
+def main(iemocap_path: str = None, device: str = None, samples_per_run: int = None):
     print("Starting multimodal embedding...", flush=True)
-    
+
     embedder = IemocapMultimodalEmbedder(device=device)
-    
+
     iemocap_path = Path(iemocap_path or Path(__file__).parent / "IEMOCAP_full_release")
     output_dir = Path(__file__).parent / "IEMOCAP_Vector"
     output_dir.mkdir(parents=True, exist_ok=True)
-    
-    # 改为逐个 Session 处理
-    for session in ["Session1", "Session2", "Session3", "Session4", "Session5"]:
+
+    # 逐个 Session 处理
+    for session in ["Session5"]:#, "Session3", "Session4", "Session5"]:
         session_path = iemocap_path / session
         if not session_path.exists():
             print(f"{session} not found, skipping.", flush=True)
             continue
-        
+
         print(f"\n{'='*60}\nProcessing {session}...\n{'='*60}", flush=True)
         docs, labels = load_session_multimodal(session_path)
         print(f"  Found {len(docs)} utterances", flush=True)
-        
+
         from collections import Counter
         print("  Label distribution:", flush=True)
         for label, count in Counter(labels).most_common():
             print(f"    {label}: {count}", flush=True)
-        
-        # 每个 Session 独立的输出文件和检查点
+
         output_path = output_dir / f"{session}_embeddings.npz"
         checkpoint_path = output_dir / f"{session}_checkpoint.npz"
-        
-        # 断点恢复（针对当前 Session）
+
+        # 断点恢复
         start_idx = 0
         if checkpoint_path.exists():
             try:
@@ -258,9 +258,12 @@ def main(iemocap_path: str = None, device: str = None):
             embeddings = []
             texts = []
             valid_labels = []
-        
+
+        # 本次运行已处理的样本计数（仅统计新编码的）
+        run_samples_count = 0
+
         print(f"Encoding documents for {session} (streaming mode)...", flush=True)
-        
+
         for i, doc in enumerate(tqdm(docs[start_idx:], initial=start_idx, total=len(docs), desc=f"Encoding {session}")):
             actual_idx = i + start_idx
             try:
@@ -270,10 +273,13 @@ def main(iemocap_path: str = None, device: str = None):
                     print(f"  Shape: {emb.shape}, dtype: {emb.dtype}", flush=True)
                     print(f"  Mean: {emb.mean():.4f}, Std: {emb.std():.4f}", flush=True)
                     print(f"  Min: {emb.min():.4f}, Max: {emb.max():.4f}", flush=True)
+
                 embeddings.append(emb)
                 texts.append(doc["text"])
                 valid_labels.append(labels[actual_idx])
-                
+                run_samples_count += 1
+
+                # 每50个样本常规保存检查点
                 if actual_idx > 0 and actual_idx % 50 == 0:
                     import torch
                     if torch.cuda.is_available():
@@ -284,53 +290,73 @@ def main(iemocap_path: str = None, device: str = None):
                             torch.xpu.empty_cache()
                     except:
                         pass
-                    # 保存当前 Session 的检查点
+
                     unique_labels_cp = sorted(list(set(valid_labels)))
                     label_to_idx_cp = {l: idx for idx, l in enumerate(unique_labels_cp)}
                     label_indices_cp = [label_to_idx_cp[l] for l in valid_labels]
                     np.savez_compressed(checkpoint_path,
-                        last_idx=np.array([actual_idx]),
-                        embeddings=np.array(embeddings),
-                        texts=texts,
-                        labels=valid_labels,
-                        label_indices=np.array(label_indices_cp),
-                        label_mapping=label_to_idx_cp
-                    )
+                                        last_idx=np.array([actual_idx]),
+                                        embeddings=np.array(embeddings),
+                                        texts=texts,
+                                        labels=valid_labels,
+                                        label_indices=np.array(label_indices_cp),
+                                        label_mapping=label_to_idx_cp)
                     print(f"\n[CHECKPOINT SAVED for {session} at sample {actual_idx}]", flush=True)
+
+                # 分批运行：达到指定样本数后立即保存并退出
+                if samples_per_run is not None and run_samples_count >= samples_per_run:
+                    print(f"\n[Reached --samples_per_run={samples_per_run}. Saving and exiting...]", flush=True)
+                    unique_labels_cp = sorted(list(set(valid_labels)))
+                    label_to_idx_cp = {l: idx for idx, l in enumerate(unique_labels_cp)}
+                    label_indices_cp = [label_to_idx_cp[l] for l in valid_labels]
+                    np.savez_compressed(checkpoint_path,
+                                        last_idx=np.array([actual_idx]),
+                                        embeddings=np.array(embeddings),
+                                        texts=texts,
+                                        labels=valid_labels,
+                                        label_indices=np.array(label_indices_cp),
+                                        label_mapping=label_to_idx_cp)
+                    print(f"Checkpoint saved. Script will exit normally.", flush=True)
+                    sys.exit(0)
+
             except Exception as e:
                 print(f"\nWarning: Failed to process sample {actual_idx} in {session}: {e}", flush=True)
-        
+
+        # 当前 Session 全部处理完成，保存最终结果
         if not embeddings:
             print(f"No successful embeddings for {session}, skipping save.", flush=True)
             continue
-        
-        embeddings = np.vstack(embeddings)
+
+        embeddings_arr = np.vstack(embeddings)
         unique_labels = sorted(list(set(valid_labels)))
         label_to_idx = {l: idx for idx, l in enumerate(unique_labels)}
         label_indices = [label_to_idx[l] for l in valid_labels]
-        
+
         np.savez_compressed(output_path,
-            embeddings=embeddings,
-            labels=np.array(valid_labels),
-            label_indices=np.array(label_indices),
-            label_mapping=label_to_idx,
-            texts=texts)
+                            embeddings=embeddings_arr,
+                            labels=np.array(valid_labels),
+                            label_indices=np.array(label_indices),
+                            label_mapping=label_to_idx,
+                            texts=texts)
         print(f"\nSaved {session} embeddings to {output_path}", flush=True)
-        print(f"  Embedding dimension: {embeddings.shape[1]}", flush=True)
-        print(f"  Valid samples: {len(embeddings)}", flush=True)
-        
-        # 完成后删除检查点（可选）
+        print(f"  Embedding dimension: {embeddings_arr.shape[1]}", flush=True)
+        print(f"  Valid samples: {len(embeddings_arr)}", flush=True)
+
+        # 完成后删除检查点
         if checkpoint_path.exists():
-            checkpoint_path.unlink()
+            # checkpoint_path.unlink()
             print(f"Removed checkpoint for {session}", flush=True)
-    
+            sys.exit(1)
+
+
     print("\nAll sessions processed.", flush=True)
 
 
 if __name__ == "__main__":
-    import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--iemocap_path", type=str, default=None)
     parser.add_argument("--device", type=str, default=None, help="e.g., 'xpu', 'cuda', 'cpu'")
+    parser.add_argument("--samples_per_run", type=int, default=None,
+                        help="每处理这么多样本后自动保存检查点并退出，用于分批运行")
     args = parser.parse_args()
-    main(iemocap_path=args.iemocap_path, device=args.device)
+    main(iemocap_path=args.iemocap_path, device=args.device, samples_per_run=args.samples_per_run)

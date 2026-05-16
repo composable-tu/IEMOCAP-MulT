@@ -1,0 +1,19 @@
+[project]
+name = "iemocap-mult"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "sentence-transformers[audio,image,video]>=5.5.0",
+    "torch>=2.8.0",
+    "torchaudio>=2.11.0",
+    "torchvision==0.23",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch" }
+
+[[tool.uv.index]]
+name = "pytorch"
+url = "https://download.pytorch.org/whl/xpu"
