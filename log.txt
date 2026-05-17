@@ -1,0 +1,27 @@
+
+[FOLD 5 COMPLETE] Best F1: 0.5787 (Epoch 17)
+
+Classification Report:
+              precision    recall  f1-score   support
+
+       Anger       0.49      0.51      0.50        68
+       Happy       0.70      0.62      0.66       434
+ Frustration       0.66      0.42      0.52       485
+     Neutral       0.61      0.77      0.68       821
+     Sadness       0.47      0.47      0.47       139
+
+    accuracy                           0.62      1947
+   macro avg       0.58      0.56      0.56      1947
+weighted avg       0.63      0.62      0.61      1947
+
+
+============================================================
+CROSS-VALIDATION RESULTS SUMMARY
+============================================================
+Fold 1 (Session1): F1 = 0.5773 (Epoch 8)
+Fold 2 (Session2): F1 = 0.6093 (Epoch 14)
+Fold 3 (Session3): F1 = 0.5449 (Epoch 23)
+Fold 4 (Session4): F1 = 0.5635 (Epoch 86)
+Fold 5 (Session5): F1 = 0.5787 (Epoch 17)
+
+Mean Macro F1: 0.5747 ± 0.0211

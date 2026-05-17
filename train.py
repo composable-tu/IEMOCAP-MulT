@@ -88,6 +88,16 @@ class CombinedLoss(nn.Module):
         return (1 - self.focal_weight) * ce + self.focal_weight * focal
 
 
+def get_lr_scheduler(optimizer, mode='max', factor=0.5, patience=10, min_lr=1e-6):
+    return torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, 
+        mode=mode, 
+        factor=factor, 
+        patience=patience, 
+        min_lr=min_lr
+    )
+
+
 class EmotionClassifier(nn.Module):
     def __init__(self, input_dim: int, hidden_dims: List[int], num_classes: int, dropout: float = 0.3):
         super().__init__()
@@ -131,18 +141,30 @@ def merge_labels(labels, merge_map):
 
 
 def load_data(vector_dir: Path):
-    train_sessions = ['Session1', 'Session2', 'Session3', 'Session4']
-    test_session = 'Session5'
+    all_sessions = ['Session1', 'Session2', 'Session3', 'Session4', 'Session5']
     
-    all_train_emb = []
-    all_train_labels = []
-    all_train_valid_mask = []
-    
-    for sess in train_sessions:
+    session_data = {}
+    for sess in all_sessions:
         emb, labels, mapping = load_session_data(sess, vector_dir)
         merged_labels, valid_indices, _ = merge_labels(labels, EMOTION_MERGE_MAP)
-        all_train_emb.append(emb[valid_indices])
-        all_train_labels.append(merged_labels)
+        session_data[sess] = {
+            'embeddings': emb[valid_indices],
+            'labels': merged_labels
+        }
+    
+    return session_data, all_sessions
+
+
+def get_fold_data(session_data: Dict, test_session: str, all_sessions: List[str]):
+    train_sessions = [s for s in all_sessions if s != test_session]
+    
+    train_emb = np.vstack([session_data[s]['embeddings'] for s in train_sessions])
+    train_labels = np.concatenate([session_data[s]['labels'] for s in train_sessions])
+    
+    test_emb = session_data[test_session]['embeddings']
+    test_labels = session_data[test_session]['labels']
+    
+    return train_emb, train_labels, test_emb, test_labels
     
     train_emb = np.vstack(all_train_emb)
     train_labels = np.concatenate(all_train_labels)
@@ -218,59 +240,20 @@ def evaluate(model, dataloader, device, label_mapping):
     return macro_f1, report
 
 
-def main(args):
-    device = torch.device(args.device if torch.xpu.is_available() else 'cpu')
-    print(f"Using device: {device}")
-    
-    print("\n" + "="*60)
-    print("Emotion Merge Strategy:")
-    print("  Happiness + Excited → Happy")
-    print("  Disgust, Fear, Surprise, Other → Other (removed)")
-    print("  Remaining: Anger, Happy, Frustration, Neutral, Sadness")
-    print("="*60 + "\n")
-    
-    vector_dir = Path(args.vector_dir)
-    train_emb, train_labels, test_emb, test_labels, label_mapping = load_data(vector_dir)
-    
-    print(f"\nDataset loaded:")
-    print(f"  Train samples: {len(train_emb)}")
-    print(f"  Test samples: {len(test_emb)}")
-    print(f"  Embedding dimension: {train_emb.shape[1]}")
-    print(f"  Number of classes: {len(label_mapping)}")
-    print(f"  Classes: {list(label_mapping.keys())}")
-    
-    print("\nTraining label distribution:")
-    for label, idx in sorted(label_mapping.items(), key=lambda x: x[1]):
-        count = np.sum(train_labels == idx)
-        print(f"  {label}: {count}")
-    
-    print("\nTest label distribution:")
-    for label, idx in sorted(label_mapping.items(), key=lambda x: x[1]):
-        count = np.sum(test_labels == idx)
-        print(f"  {label}: {count}")
-    
+def train_fold(train_emb, train_labels, test_emb, test_labels, label_mapping, args, device, fold_num, total_folds):
     num_classes = len(label_mapping)
     class_weights = compute_balanced_weights(train_labels, num_classes).to(device)
-    print(f"\nComputed class weights:")
-    for i, w in enumerate(class_weights):
-        label_name = [k for k, v in label_mapping.items() if v == i][0]
-        print(f"  {label_name}: {w.item():.4f}")
     
     train_dataset = IEMOCAPDataset(train_emb, train_labels)
     test_dataset = IEMOCAPDataset(test_emb, test_labels)
     
     weighted_sampler = get_weighted_sampler(train_labels)
-    
-    train_loader = DataLoader(
-        train_dataset, 
-        batch_size=args.batch_size,
-        sampler=weighted_sampler
-    )
+    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, sampler=weighted_sampler)
     test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False)
     
     model = EmotionClassifier(
         input_dim=train_emb.shape[1],
-        hidden_dims=[1024, 512, 256],
+        hidden_dims=[2048, 1024, 512, 256],
         num_classes=num_classes,
         dropout=args.dropout
     )
@@ -285,48 +268,123 @@ def main(args):
     )
     
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scheduler = get_lr_scheduler(
+        optimizer, 
+        mode='max', 
+        factor=args.lr_decay_factor, 
+        patience=args.lr_decay_patience, 
+        min_lr=args.min_lr
+    )
     
     epochs_without_improvement = 0
     best_f1 = 0.0
     best_epoch = 0
     
-    print("\n" + "="*60)
-    print("Starting training...")
-    print("="*60)
-    
     for epoch in range(args.epochs):
-        print(f"\nEpoch {epoch+1}/{args.epochs}")
-        
         train_loss = train_epoch(model, train_loader, criterion, optimizer, device)
         macro_f1, report = evaluate(model, test_loader, device, label_mapping)
         
         current_lr = optimizer.param_groups[0]['lr']
-        print(f"\nTrain loss: {train_loss:.4f} | LR: {current_lr:.6f}")
-        print(f"Test Macro F1: {macro_f1:.4f}")
-        print("\nClassification Report:")
-        print(report)
+        print(f"  Epoch {epoch+1}/{args.epochs} - Loss: {train_loss:.4f} | LR: {current_lr:.6f} | F1: {macro_f1:.4f}")
         
         if macro_f1 > best_f1:
             best_f1 = macro_f1
             best_epoch = epoch + 1
             epochs_without_improvement = 0
-            torch.save({
-                'epoch': epoch,
-                'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'best_f1': best_f1,
-                'label_mapping': label_mapping,
-            }, args.output_path)
-            print(f"\n[BEST MODEL SAVED] Macro F1: {best_f1:.4f}")
+            if args.save_fold_models:
+                torch.save({
+                    'model_state_dict': model.state_dict(),
+                    'best_f1': best_f1,
+                    'label_mapping': label_mapping,
+                }, f"fold{fold_num}_model.pth")
         else:
             epochs_without_improvement += 1
             if epochs_without_improvement >= args.patience:
-                print(f"\n[EARLY STOPPING] No improvement for {args.patience} epochs")
+                print(f"  [EARLY STOPPING] No improvement for {args.patience} epochs")
                 break
+        
+        scheduler.step(macro_f1)
+    
+    return best_f1, best_epoch, report
+
+
+def main(args):
+    device = torch.device(args.device if torch.xpu.is_available() else 'cpu')
+    print(f"Using device: {device}")
     
     print("\n" + "="*60)
-    print(f"Training complete!")
-    print(f"Best Macro F1: {best_f1:.4f} (Epoch {best_epoch})")
+    print("Leave-One-Session-Out Cross-Validation")
+    print("Emotion Merge Strategy:")
+    print("  Happiness + Excited → Happy")
+    print("  Disgust, Fear, Surprise, Other → Other (removed)")
+    print("  Remaining: Anger, Happy, Frustration, Neutral, Sadness")
+    print("="*60 + "\n")
+    
+    vector_dir = Path(args.vector_dir)
+    session_data, all_sessions = load_data(vector_dir)
+    
+    label_mapping = {'Anger': 0, 'Happy': 1, 'Frustration': 2, 'Neutral': 3, 'Sadness': 4}
+    num_classes = len(label_mapping)
+    
+    print(f"Dataset loaded: 5 sessions")
+    print(f"Embedding dimension: {session_data['Session1']['embeddings'].shape[1]}")
+    print(f"Classes: {list(label_mapping.keys())}\n")
+    
+    fold_results = []
+    
+    print("="*60)
+    print("Starting Cross-Validation...")
+    print("="*60)
+    
+    for fold, test_session in enumerate(all_sessions, 1):
+        print(f"\n{'='*60}")
+        print(f"FOLD {fold}/5: Testing on {test_session}")
+        print(f"{'='*60}")
+        
+        train_emb, train_labels, test_emb, test_labels = get_fold_data(
+            session_data, test_session, all_sessions
+        )
+        
+        print(f"Train samples: {len(train_emb)} | Test samples: {len(test_emb)}")
+        
+        print(f"\nTraining label distribution:")
+        for label, idx in sorted(label_mapping.items(), key=lambda x: x[1]):
+            count = np.sum(train_labels == idx)
+            print(f"  {label}: {count}")
+        
+        print(f"\nTest label distribution:")
+        for label, idx in sorted(label_mapping.items(), key=lambda x: x[1]):
+            count = np.sum(test_labels == idx)
+            print(f"  {label}: {count}")
+        
+        best_f1, best_epoch, report = train_fold(
+            train_emb, train_labels, test_emb, test_labels,
+            label_mapping, args, device, fold, 5
+        )
+        
+        fold_results.append({
+            'fold': fold,
+            'test_session': test_session,
+            'best_f1': best_f1,
+            'best_epoch': best_epoch,
+            'report': report
+        })
+        
+        print(f"\n[FOLD {fold} COMPLETE] Best F1: {best_f1:.4f} (Epoch {best_epoch})")
+        print("\nClassification Report:")
+        print(report)
+    
+    print("\n" + "="*60)
+    print("CROSS-VALIDATION RESULTS SUMMARY")
+    print("="*60)
+    
+    all_f1s = [r['best_f1'] for r in fold_results]
+    for r in fold_results:
+        print(f"Fold {r['fold']} ({r['test_session']}): F1 = {r['best_f1']:.4f} (Epoch {r['best_epoch']})")
+    
+    mean_f1 = np.mean(all_f1s)
+    std_f1 = np.std(all_f1s)
+    print(f"\nMean Macro F1: {mean_f1:.4f} ± {std_f1:.4f}")
     print("="*60)
 
 
@@ -342,12 +400,20 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--weight_decay", type=float, default=1e-2)
-    parser.add_argument("--dropout", type=float, default=0.4)
+    parser.add_argument("--dropout", type=float, default=0.3)
     parser.add_argument("--label_smoothing", type=float, default=0.1)
     parser.add_argument("--focal_gamma", type=float, default=2.0)
-    parser.add_argument("--focal_weight", type=float, default=0.7)
+    parser.add_argument("--focal_weight", type=float, default=0.5)
     parser.add_argument("--patience", type=int, default=150,
                         help="Early stopping patience")
+    parser.add_argument("--lr_decay_factor", type=float, default=0.5,
+                        help="Learning rate decay factor (new_lr = old_lr * factor)")
+    parser.add_argument("--lr_decay_patience", type=int, default=30,
+                        help="Patience for learning rate decay (epochs without improvement)")
+    parser.add_argument("--min_lr", type=float, default=1e-4,
+                        help="Minimum learning rate")
+    parser.add_argument("--save_fold_models", action="store_true", default=False,
+                        help="Whether to save models for each fold")
     
     args = parser.parse_args()
     main(args)
