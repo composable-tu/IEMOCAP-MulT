@@ -165,3 +165,9 @@ cython_debug/
 IEMOCAP_full_release/
 
 !IEMOCAP_full_release/.gitkeep
+
+IEMOCAP_Vector\Session1_checkpoint.npz
+IEMOCAP_Vector\Session2_checkpoint.npz
+IEMOCAP_Vector\Session3_checkpoint.npz
+IEMOCAP_Vector\Session4_checkpoint.npz
+IEMOCAP_Vector\Session5_checkpoint.npz
